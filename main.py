@@ -21,8 +21,8 @@ if __name__ == "__main__":
     instrument_token_list = instrument_token_manager.get_instrument_tokens()
 
     if instrument_token_list is not None:
-        instrument_token = get_instrument_token(instrument_token_list, "BEL")
-        ohcl_df = load_from_kite(kite, instrument_token, '2025-04-06', '2025-10-07', interval="15minute")
+        instrument_token = get_instrument_token(instrument_token_list, "BAJFINANCE")
+        ohcl_df = load_from_kite(kite, instrument_token, '2025-07-06', '2025-10-07', interval="15minute")
         ha_df = calculate_heikin_ashi(ohcl_df)
         ha_df = add_technical_indicators(ha_df)
         train_model_new(ha_df)

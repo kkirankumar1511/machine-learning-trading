@@ -28,6 +28,56 @@ if FAST_MODE and MIXED_PRECISION:
     except Exception:
         pass  # harmless if not supported
 
+def find_best_threshold_constrained(y_true, y_prob, min_recall=0.65, beta=0.7):
+    """
+    Pick threshold that maximizes F_beta (beta<1 favors precision),
+    but only among thresholds where recall >= min_recall.
+    Falls back to global best F_beta if none meet the recall floor.
+    """
+    y_true = np.asarray(y_true).reshape(-1).astype(int)
+    y_prob = np.asarray(y_prob).reshape(-1).astype(float)
+
+    prec, rec, thr = precision_recall_curve(y_true, y_prob)
+    # thresholds array has length len(prec)-1; align to metrics (drop the first point at recall=1.0)
+    valid = np.arange(len(thr))
+    P, R = prec[1:], rec[1:]
+    T = thr
+
+    # F_beta (beta<1 emphasizes precision)
+    beta2 = beta * beta
+    fbeta = (1 + beta2) * P * R / np.clip(beta2 * P + R, 1e-8, None)
+
+    # apply recall floor
+    mask = R >= min_recall
+    if mask.any():
+        idx = np.nanargmax(fbeta[mask])
+        sel = np.flatnonzero(mask)[idx]
+    else:
+        # fallback: best overall fbeta
+        sel = int(np.nanargmax(fbeta))
+
+    best_thr = float(T[sel])
+    best_prec = float(P[sel])
+    best_rec  = float(R[sel])
+    best_fbeta = float(fbeta[sel])
+    return best_thr, best_prec, best_rec, best_fbeta
+
+
+def apply_rule_filter(df_window, preds, rsi_col='RSI21', ema_col='ema20',
+                      min_rsi=55.0, require_above_ema=True):
+    """
+    Optional precision booster: convert some 1s to 0s unless basic trend conditions hold.
+    df_window: DataFrame aligned to preds (same length as pred array)
+    """
+    preds = preds.astype(int).copy()
+    mask = preds == 1
+    if mask.any():
+        rsi_ok = df_window[rsi_col].values >= min_rsi if rsi_col in df_window else np.ones_like(preds, dtype=bool)
+        ema_ok = (df_window['HA_close'].values >= df_window[ema_col].values) if require_above_ema and ema_col in df_window else np.ones_like(preds, dtype=bool)
+        keep = rsi_ok & ema_ok
+        preds[mask & (~keep)] = 0
+    return preds
+
 
 def create_classification_dataset(features, target, look_back=1):
     """
@@ -78,7 +128,7 @@ def create_classification_model_GRU(look_back, n_features):
         Input(shape=(look_back, n_features)),
         GRU(48, return_sequences=True),
         LayerNormalization(),
-        Dropout(0.1),
+        Dropout(0.2),
         GRU(24),
         Dense(16, activation='relu'),
         Dense(1, activation='sigmoid', dtype='float32')  # keep output in fp32 under mixed precision
@@ -120,40 +170,41 @@ def make_target_majority_next_k(df, k: int = 5, q: int | None = None):
     return d
 
 
-def train_model_new(df):
+def train_model_new(
+    df,
+    train_window_size: int = 500,   # was 1000
+    test_window_size: int  = 100,    # was 200
+    look_back: int         = 60,    # was 90
+    val_frac: float        = 0.15,  # validation slice from the tail of train sequences
+    epochs: int            = 70,
+    batch_size: int        = 128,
+    patience: int          = 8,
+    use_gru: bool          = True,  # toggle between your GRU/LSTM builders
+):
     df = df.copy()
 
     # ---- Build "3 of next 5 up" target on Heikin-Ashi ----
-    # Assumes HA_close exists already.
     df = make_target_majority_next_k(df, k=5, q=3)
 
-    # ---- Technical features you already compute elsewhere ----
-    # If you call add_technical_indicators(df), do it BEFORE this function, or do it here:
-    # df = add_technical_indicators(df)
-
+    # ---- Feature set ----
     feature_columns = [
         'HA_open','HA_low','HA_high','HA_close',
         'rsi','RSI21','macd','macdsignal','macdhist','macdhist_slope',
-        'ATR14', 'ema20', 'ema50', 'ha_body_ratio', 'RSI21_diff', 'MACD_hist_slope', 'Close_over_EMA20','trend_strength'
+        'ATR14','ema20','ema50','ha_body_ratio',
+        'RSI21_diff','MACD_hist_slope','Close_over_EMA20','trend_strength'
     ]
-    feature_columns = [c for c in feature_columns if c in df.columns]  # keep only present cols
+    feature_columns = [c for c in feature_columns if c in df.columns]
     target_column = 'Target'
 
-    # Drop rows with any NA in features/target (avoid leakage by not filling post-target)
+    # Clean
     df = df.dropna(subset=feature_columns + [target_column]).copy()
 
     print("Feature columns being used:", feature_columns)
     print(df[[target_column]].value_counts(normalize=True).rename("proportion"))
 
-    # --- Walk-Forward Validation Parameters ---
-    train_window_size = 1000
-    test_window_size  = 200
-    look_back = 90
-    n_features = len(feature_columns)
+    all_predictions, all_actuals = [], []
 
-    all_predictions = []
-    all_actuals     = []
-
+    # number of folds
     n_splits = (len(df) - train_window_size) // test_window_size
     print(f"\nNumber of walk-forward splits: {n_splits}")
 
@@ -161,25 +212,26 @@ def train_model_new(df):
         start_idx     = i * test_window_size
         train_end_idx = start_idx + train_window_size
         test_end_idx  = train_end_idx + test_window_size
-        if test_end_idx > len(df): break
+        if test_end_idx > len(df):
+            break
 
-        print(f"\n--- Split {i + 1}/{n_splits} ---")
+        print(f"\n--- Split {i + 1}/{n_splits} "
+              f"[train {start_idx}:{train_end_idx} | test {train_end_idx}:{test_end_idx}] ---")
 
         train_df = df.iloc[start_idx:train_end_idx]
         test_df  = df.iloc[train_end_idx:test_end_idx]
 
         # ---- Scale on train only ----
-        feature_scaler = MinMaxScaler()
-        feature_scaler.fit(train_df[feature_columns])
-
-        X_train_scaled = feature_scaler.transform(train_df[feature_columns])
+        scaler = MinMaxScaler()
+        scaler.fit(train_df[feature_columns])
+        X_train_scaled = scaler.transform(train_df[feature_columns])
 
         # test needs look_back context from end of train
         context_df = train_df.iloc[-look_back:]
         combined_test_df = pd.concat([context_df, test_df], axis=0)
-        X_test_scaled = feature_scaler.transform(combined_test_df[feature_columns])
+        X_test_scaled = scaler.transform(combined_test_df[feature_columns])
 
-        # Raw targets (1D)
+        # targets (1D)
         y_train_raw = train_df[target_column].values.reshape(-1)
         y_test_raw  = combined_test_df[target_column].values.reshape(-1)
 
@@ -187,49 +239,75 @@ def train_model_new(df):
         trainX, trainY = create_classification_dataset(X_train_scaled, y_train_raw, look_back)
         testX,  testY  = create_classification_dataset(X_test_scaled,  y_test_raw,  look_back)
 
-        if testX.shape[0] == 0:
-            print("Warning: testX is empty. Skipping this split.")
+        if testX.shape[0] == 0 or trainX.shape[0] < 10:
+            print("Warning: insufficient sequences in this split. Skipping.")
             continue
 
-        # ---- Temporal validation slice (last 15% of train sequences) ----
-        val_frac = 0.15
+        # ---- Temporal validation slice from tail of train sequences ----
         val_size = max(1, int(len(trainX) * val_frac))
         Xtr_fit, Ytr_fit = trainX[:-val_size], trainY[:-val_size]
         Xval,    Yval    = trainX[-val_size:], trainY[-val_size:]
 
-        # ---- Build model (your existing LSTM definition is fine) ----
-        model = create_classification_model_GRU(look_back, n_features)
+        # ---- Build model ----
+        model = create_classification_model_GRU(look_back, len(feature_columns)) if use_gru \
+                else create_classification_model(look_back, len(feature_columns))
+
+        # ---- Callbacks ----
+        cbs = [
+            EarlyStopping(monitor='val_loss', patience=patience, restore_best_weights=True),
+            ReduceLROnPlateau(monitor='val_loss', factor=0.5, patience=max(2, patience//2), min_lr=1e-5, verbose=0),
+        ]
 
         # ---- Class weights (balanced) ----
         try:
+            # you already imported compute_class_weight at top-level
             classes = np.array([0, 1])
             weights = compute_class_weight(class_weight='balanced', classes=classes, y=Ytr_fit)
             class_weights = {0: float(weights[0]), 1: float(weights[1])}
         except Exception as e:
-            print("Class weight computation failed, defaulting to 1.0:", e)
+            print("Class weight computation failed, using 1.0:", e)
             class_weights = {0: 1.0, 1: 1.0}
 
-        # ---- Train (you can set verbose=1 if you want logs) ----
-        model.fit(
-            Xtr_fit, Ytr_fit,
-            validation_data=(Xval, Yval),
-            epochs=60, batch_size=128, verbose=1,
-        )
+        # ---- tf.data pipelines ----
+        train_ds = tf.data.Dataset.from_tensor_slices((Xtr_fit, Ytr_fit)).cache().batch(batch_size).prefetch(tf.data.AUTOTUNE)
+        val_ds   = tf.data.Dataset.from_tensor_slices((Xval,    Yval)).batch(batch_size).prefetch(tf.data.AUTOTUNE)
+        test_ds  = tf.data.Dataset.from_tensor_slices((testX,   testY)).batch(batch_size).prefetch(tf.data.AUTOTUNE)
 
-        # ---- Tune threshold on validation (maximize F1) ----
-        val_prob = model.predict(Xval, verbose=0).ravel()
-        prec, rec, thr = precision_recall_curve(Yval, val_prob)
-        f1 = 2 * prec * rec / (prec + rec + 1e-8)
-        if len(thr) == 0:
-            best_thr = 0.5
-            print("No valid thresholds from PR curve; using 0.50")
-        else:
-            best_thr = float(thr[np.nanargmax(f1)])
-        print(f"  best_thr={best_thr:.3f}  (val F1={np.nanmax(f1):.3f})")
+        # ---- Train ----
+        model.fit(train_ds,
+                  validation_data=val_ds,
+                  epochs=epochs,
+                  callbacks=cbs,
+                  class_weight=class_weights,
+                  verbose=1)
+
+        # ---- Tune threshold on validation (favor precision, keep recall floor) ----
+        val_prob = model.predict(val_ds, verbose=0).ravel()
+
+        # e.g., require at least 0.65 recall, weight precision via beta=0.7 (tweak to taste)
+        best_thr, best_p, best_r, best_f = find_best_threshold_constrained(
+            Yval, val_prob, min_recall=0.65, beta=0.7
+        )
+        print(
+            f"  Selected threshold={best_thr:.3f}  (val Precision={best_p:.3f}, Recall={best_r:.3f}, F_beta(0.7)={best_f:.3f})")
 
         # ---- Predict on test with tuned threshold ----
-        test_prob = model.predict(testX, verbose=0).ravel()
+        test_prob = model.predict(test_ds, verbose=0).ravel()
         test_pred = (test_prob >= best_thr).astype(int)
+
+        # (Optional) precision booster: rule-based filter on predictions
+        # Build a DataFrame aligned with test sequences' last timestamps to filter by RSI/EMA
+        # We need the same rows used for testY (the last row of each test sequence).
+        # Reconstruct the last timestamps from combined_test_df:
+        test_seq_end_idx = combined_test_df.index[look_back:]  # aligns with testX/testY
+        test_meta = combined_test_df.loc[test_seq_end_idx, :]  # grab columns to use in filter
+
+        # Apply filter (tune min_rsi or disable EMA requirement as needed)
+        test_pred = apply_rule_filter(
+            test_meta, test_pred,
+            rsi_col='RSI21', ema_col='ema20',
+            min_rsi=55.0, require_above_ema=True
+        )
 
         all_predictions.extend(test_pred.tolist())
         all_actuals.extend(testY.reshape(-1).tolist())
@@ -258,8 +336,10 @@ def train_model_new(df):
     sns.heatmap(cm, annot=True, fmt='d', cmap='Blues',
                 xticklabels=['Down/Flat (0)', 'Up (1)'],
                 yticklabels=['Down/Flat (0)', 'Up (1)'])
-    plt.xlabel('Predicted'); plt.ylabel('True'); plt.title('Confusion Matrix (WFV, 3-of-5 Up)')
+    plt.xlabel('Predicted'); plt.ylabel('Actual')
+    plt.title('Confusion Matrix (WFV, 3-of-5 Up)')
     plt.tight_layout(); plt.show()
+
 
 
 
