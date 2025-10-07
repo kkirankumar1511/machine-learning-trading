@@ -1,0 +1,11 @@
+yfinance
+scikit-learn
+numpy
+pandas
+ta-lib
+tensorflow>=2.10.0
+kiteconnect
+pyyaml
+matplotlib
+seaborn
+intel-tensorflow
