@@ -6,7 +6,12 @@ from keras.src.layers import LSTM
 from sklearn.utils import compute_class_weight
 
 from config import load_config
-from utils import save_json, save_threshold, _date_str, _ensure_dir, save_model, save_scaler
+from data_loader import fetch_recent_from_kite
+from features import build_features
+from trade_eval import evaluate_trades_on_test, write_trade_csv
+from trade_filter_criteria import filter_long_conditions
+from utils import save_json, save_threshold, _date_str, _ensure_dir, save_model, save_scaler, artifacts_dir, \
+    load_final_artifacts, ensure_datetime_index
 
 FAST_MODE = True
 MIXED_PRECISION = True  # set False if you run CPU-only and see warnings
@@ -106,7 +111,7 @@ def create_classification_model_GRU(look_back, n_features):
     )
     return model
 
-def make_target_next_candle(df: pd.DataFrame, horizon: int = 1) -> pd.DataFrame:
+def make_target_next_candle_for_ha(df: pd.DataFrame, horizon: int = 1) -> pd.DataFrame:
     d = df.copy()
     d["Future_HA_close"] = d["HA_close"].shift(-horizon)
     d["Target"] = (d["Future_HA_close"] > d["HA_close"]).astype(int)
@@ -115,7 +120,7 @@ def make_target_next_candle(df: pd.DataFrame, horizon: int = 1) -> pd.DataFrame:
     return d
 
 
-def make_target_with_margin(df: pd.DataFrame, horizon: int = 1, margin: float = 0.002):
+def make_target_with_margin_for_ha(df: pd.DataFrame, horizon: int = 1, margin: float = 0.002):
     d = df.copy()
     d["Future_HA_close"] = d["HA_close"].shift(-horizon)
     rel = (d["Future_HA_close"] - d["HA_close"]) / d["HA_close"]
@@ -123,7 +128,7 @@ def make_target_with_margin(df: pd.DataFrame, horizon: int = 1, margin: float = 
     d = d.dropna(subset=["Future_HA_close"])
     return d
 
-def make_target_majority_next_k(df, k: int = 5, q: int | None = None):
+def make_target_majority_next_k_for_ha(df, k: int = 5, q: int | None = None):
     """
     Label 1 if at least q of the next k HA_close values are greater than current HA_close.
     Default q = ceil(k/2).
@@ -138,6 +143,27 @@ def make_target_majority_next_k(df, k: int = 5, q: int | None = None):
     future_up_counts = 0
     for h in range(1, k + 1):
         future_up_counts = future_up_counts + (d["HA_close"].shift(-h) > d["HA_close"])
+    d["Target"] = (future_up_counts >= q).astype(int)
+
+    # drop the last k rows that have NaNs due to shifting
+    d = d.iloc[:-k].copy()
+    return d
+
+def make_target_majority_next_k(df, k: int = 5, q: int | None = None):
+    """
+    Label 1 if at least q of the next k HA_close values are greater than current HA_close.
+    Default q = ceil(k/2).
+    Requires: HA_close column present.
+    """
+    if "close" not in df.columns:
+        raise ValueError("make_target_majority_next_k: requires 'close' column.")
+    if q is None:
+        q = (k + 1) // 2
+
+    d = df.copy()
+    future_up_counts = 0
+    for h in range(1, k + 1):
+        future_up_counts = future_up_counts + (d["close"].shift(-h) > d["close"])
     d["Target"] = (future_up_counts >= q).astype(int)
 
     # drop the last k rows that have NaNs due to shifting
@@ -166,7 +192,7 @@ def train_model_new(
     train_cfg = cfg.get('training', {})
 
     df = df.copy()
-
+    df = ensure_datetime_index(df)
     # ---- Target: 3-of-next-5 up ----
     df = make_target_majority_next_k(df, k=5, q=3)
     #df = make_target_with_margin(df,3)
@@ -196,13 +222,13 @@ def train_model_new(
     print(df[[target_column]].value_counts(normalize=True).rename("proportion"))
 
     # ---- Output dirs ----
-    OUT_DIR = os.path.join(out_root, str(instrument).replace("/", "_"), timeframe)
+    OUT_DIR = os.path.join(out_root, str(instrument).replace("/", "_"), timeframe,candle_type)
     _ensure_dir(OUT_DIR)
 
     all_predictions, all_actuals = [], []
     per_fold_meta = []
     tuned_thresholds = []
-
+    all_trades_rows = []
     # ---- Walk-forward splits ----
     n_splits = (len(df) - train_window_size) // test_window_size
     print(f"\nNumber of walk-forward splits: {n_splits}")
@@ -215,10 +241,10 @@ def train_model_new(
         if test_end_idx > len(df):
             break
 
+        tr_start = _date_str(df.index[start_idx])
+        tr_end = _date_str(df.index[train_end_idx - 1])
+        fold_id = f"fold_{i:03d}_{tr_start}_{tr_end}"
         if save_per_fold:
-            tr_start = _date_str(df.index[start_idx])
-            tr_end   = _date_str(df.index[train_end_idx - 1])
-            fold_id  = f"fold_{i:03d}_{tr_start}_{tr_end}"
             FOLD_DIR = os.path.join(OUT_DIR, fold_id)
             _ensure_dir(FOLD_DIR)
             print(f"\n--- Split {i + 1}/{n_splits} [{fold_id}] ---")
@@ -303,6 +329,42 @@ def train_model_new(
         test_prob = model.predict(test_ds, verbose=0).ravel()
         test_pred = (test_prob >= best_thr).astype(int)
 
+        # Apply filter: turn some 1s into 0s if trend is weak
+        test_seq_end_idx = combined_test_df.index[look_back:]
+        test_meta = combined_test_df.loc[test_seq_end_idx].copy()
+        keep_mask = filter_long_conditions(test_meta, min_rsi=55.0, min_trend_strength=1.005)
+        test_pred_filtered = test_pred.copy()
+        test_pred_filtered[(test_pred_filtered == 1) & (~keep_mask)] = 0
+
+        fold_out_dir = os.path.join(OUT_DIR, "trade_logs")
+        summary_trade, trade_log_df, _ = evaluate_trades_on_test(
+            combined_test_df=combined_test_df,
+            test_seq_end_idx=test_seq_end_idx,
+            preds=test_pred_filtered,
+            out_dir=fold_out_dir,
+            fold_id=fold_id,
+            atr_mult_sl=1.5,
+            r_mult_tp=2.0,
+            max_holding_bars=12,
+            entry_mode="breakout",
+            breakout_buffer=0.0005,  # 5 bps above signal high
+            use_breakeven=True,
+            be_trigger_R=1.0,
+            use_trailing_atr=True,
+            trail_trigger_R=1.5,
+            trail_atr_mult=1.0,
+            single_position=True,
+            square_off_time_ist="15:00",
+            write_csv = False
+        )
+        if trade_log_df is not None and len(trade_log_df) > 0:
+            trade_log_df = trade_log_df.copy()
+            trade_log_df["fold_id"] = fold_id
+            trade_log_df["instrument"] = instrument
+            trade_log_df["timeframe"] = timeframe
+            all_trades_rows.append(trade_log_df)
+        print(f"  Trades -> n={summary_trade['n_trades']}  TP={summary_trade['tp']}  SL={summary_trade['sl']}  Exp={summary_trade['expired']}  Win={summary_trade['win_rate']:.3f}  avgR={summary_trade['avg_R']:.3f}")
+
         # Per-fold metrics
         fold_acc  = accuracy_score(testY, test_pred)
         fold_prec = precision_score(testY, test_pred, zero_division=0)
@@ -350,6 +412,10 @@ def train_model_new(
             }
             save_json(meta, os.path.join(FOLD_DIR, "meta.json"))
             per_fold_meta.append(meta)
+
+        # ---- Write ONE combined trades CSV ----
+
+    write_trade_csv(all_trades_rows,OUT_DIR,instrument,timeframe)
 
     # ---- Aggregate CV metrics ----
     if len(all_actuals) == 0:
@@ -465,5 +531,47 @@ def train_model_new(
     save_json(final_meta, os.path.join(OUT_DIR, "final_meta.json"))
     print(f"Saved final artifacts in {OUT_DIR}")
 
+
+
+# ==========================
+# Ensure artifacts per symbol (train-once if missing)
+# ==========================
+def ensure_artifacts_for_symbols(kite, instrument_tokens_map, symbols, look_back, interval, cfg, timeframe_label,candle_type):
+    for sym in symbols:
+        art_dir = artifacts_dir(sym, timeframe_label, root="artifacts", candle_type=candle_type)
+        model, scaler, threshold = load_final_artifacts(art_dir)
+        if model is not None and scaler is not None and threshold is not None:
+            print(f"[ART] {sym}: artifacts found.")
+            continue
+
+        print(f"[ART] {sym}: training once to create artifacts...")
+        token = instrument_tokens_map.get(sym)
+        if token is None:
+            print(f"  -> Missing token for {sym}, skipping.")
+            continue
+
+        raw = fetch_recent_from_kite(kite, token, days=max(90, cfg['training'].get('train_days', 180)), interval=interval)
+        if raw is None or len(raw) < 2000:
+            print(f"  -> Not enough history for {sym} (got {0 if raw is None else len(raw)} rows), skipping.")
+            continue
+
+        df = build_features(raw)
+        df = ensure_datetime_index(df)
+
+        train_model_new(
+            df,
+            instrument=sym,
+            train_window_size=cfg['training'].get('train_window_size', 500),
+            test_window_size=cfg['training'].get('test_window_size', 100),
+            look_back=look_back,
+            epochs=cfg['training'].get('epochs', 50),
+            batch_size=cfg['training'].get('batch_size', 64),
+            patience=cfg['training'].get('patience', 5),
+            use_gru=True,
+            timeframe=timeframe_label,
+            out_root="artifacts",
+            save_per_fold=False, # save_per_fold=False in your latest version if you added that flag
+            candle_type = candle_type
+        )
 
 

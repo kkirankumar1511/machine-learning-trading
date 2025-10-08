@@ -8,20 +8,27 @@ data:
   load_instrument: False
   lookback: 60          # number of past days to use as input
   predict_horizon: 10   # number of days to predict (we will average them)
-  feature_cols:
-    - open
-    - high
-    - low
-    - close
-  local_csv: ../data/ind_nifty1list.csv
+  local_csv: data/ind_nifty10list.csv
 
 training:
+  kite-interval: 15minute
+  timeframe: 15m
   re-train: True
-  batch_size: 32
-  epochs: 20
+  batch_size: 64
+  train_window_size: 800
+  test_window_size: 200
+  train_days : 200
+  lookback: 90
+  epochs: 50
   validation_split: 0.1
   model_save_path: ../models
   scaler_save_path: ../scalers
+
+risk:
+  starting_equity_rs: 200000.0
+  risk_pct: 0.0075
+  lot_size: 1
+
 
 kite:
   api_key: "usvvbzqq7736z01b"

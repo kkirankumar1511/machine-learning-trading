@@ -1,6 +1,9 @@
 import json
 import pickle
 from pathlib import Path
+
+import numpy as np
+import pandas as pd
 import tensorflow as tf
 import pickle
 import joblib
@@ -88,3 +91,66 @@ def load_final_artifacts(art_dir: Path):
         threshold = 0.5
 
     return model, scaler, threshold
+
+def ensure_datetime_index(df: pd.DataFrame,
+                          prefer_tz: str | None = "Asia/Kolkata",
+                          epoch_index_unit: str | None = None) -> pd.DataFrame:
+    """
+    Ensure df has a tz-naive DatetimeIndex suitable for numpy/sklearn.
+    - If index already datetime: convert to prefer_tz (if tz-aware or if utc), then drop tz.
+    - Else try a datetime-like column: ['datetime','date','timestamp',...]
+    - Else try integer epoch index (ns/us/ms/s) (auto or forced via epoch_index_unit).
+    - Returns df with sorted, tz-naive DatetimeIndex.
+    """
+    d = df.copy()
+
+    # 1) Index already datetime-like?
+    if pd.api.types.is_datetime64_any_dtype(d.index):
+        idx = pd.DatetimeIndex(d.index)
+        # If tz-aware, convert to prefer_tz then remove tz; if tz-naive, just keep as-is
+        if idx.tz is not None:
+            if prefer_tz is not None:
+                idx = idx.tz_convert(prefer_tz)
+            else:
+                idx = idx.tz_convert("UTC")
+            idx = idx.tz_localize(None)  # <- make tz-naive for sklearn/numpy
+        d.index = idx
+        return d.sort_index()
+
+    # 2) Look for a datetime column
+    cand_cols = ["datetime", "date", "timestamp", "Datetime", "Date", "Timestamp"]
+    for c in cand_cols:
+        if c in d.columns:
+            ts = pd.to_datetime(d[c], errors="coerce", utc=True)  # parse as UTC first
+            # If you prefer IST internally, convert then drop tz:
+            if prefer_tz is not None:
+                ts = ts.dt.tz_convert(prefer_tz)
+            # Drop tz so numpy/sklearn won't choke
+            ts = ts.dt.tz_localize(None)
+            d = d.loc[ts.notna()].copy()
+            d.index = ts[ts.notna()]
+            d = d.drop(columns=[c])
+            return d.sort_index()
+
+    # 3) Try integer epoch index (auto-detect unit)
+    if pd.api.types.is_integer_dtype(d.index):
+        vals = d.index.values.astype("int64")
+        unit_order = (
+            [epoch_index_unit] if epoch_index_unit in {"ns","us","ms","s"} else ["ns","us","ms","s"]
+        )
+        for unit in unit_order:
+            try:
+                ts = pd.to_datetime(vals, unit=unit, errors="coerce", utc=True)
+                if ts.notna().any():
+                    if prefer_tz is not None:
+                        ts = ts.tz_convert(prefer_tz)
+                    ts = ts.tz_localize(None)
+                    d.index = ts
+                    return d.sort_index()
+            except Exception:
+                continue
+
+    raise ValueError(
+        "ensure_datetime_index: could not create a DatetimeIndex. "
+        "Provide a datetime column or an epoch index (ns/us/ms/s)."
+    )

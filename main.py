@@ -1,5 +1,6 @@
 import os
 
+from broker_kite import PaperPosition, atr_sizing, manage_exit
 from live_trade_15m_kite_paper import wait_for_next_close
 from predict_agent import latest_prediction
 
@@ -14,36 +15,15 @@ import numpy as np
 import pandas as pd
 
 
-from data_loader import get_kite_client, csv_loader
+from data_loader import get_kite_client, csv_loader, fetch_recent_from_kite
 from config import load_config
 from data_loader import load_from_kite
 from instrument_token import InstrumentTokenManager
 from utils import get_instrument_token, artifacts_dir, load_final_artifacts
 from features import add_technical_indicators, build_features, build_features_for_ha
-from training_agent import train_model_new  # your upgraded function that saves final artifacts
+from training_agent import train_model_new, ensure_artifacts_for_symbols  # your upgraded function that saves final artifacts
 
 # ---------- Live predict helpers ----------
-
-IST = pytz.timezone("Asia/Kolkata")
-
-def now_ist():
-    return datetime.now(tz=IST)
-
-def fetch_recent_from_kite(kite, instrument_token: int, days: int = 120, interval: str = "15minute"):
-    """
-    Pull enough history to compute indicators (120d default).
-    """
-    end_dt   = now_ist()
-    start_dt = end_dt - timedelta(days=days)
-    # Your loader expects strings 'YYYY-MM-DD'
-    df = load_from_kite(
-        kite, instrument_token,
-        start_dt.strftime("%Y-%m-%d"),
-        end_dt.strftime("%Y-%m-%d"),
-        interval=interval
-    )
-    return df
-
 
 # ============= MAIN =============
 if __name__ == "__main__":
@@ -51,107 +31,101 @@ if __name__ == "__main__":
 
     # ----- Instruments mapping / tokens -----
     instrument_token_manager = InstrumentTokenManager()
+
     if cfg['data'].get('load_instrument', False):
         instrument_token_manager.set_instrument_tokens()
+
     kite_cfg = cfg['kite']
     kite = get_kite_client(kite_cfg['api_key'], kite_cfg['access_token'])
-    instrumentDf = csv_loader(cfg['data']['local_csv'])
 
-    # === Choose the trading symbol (Kite name, e.g., "BAJFINANCE") ===
-    SYMBOL = "INDIGO"
+    instrumentDf = csv_loader(cfg['data']['local_csv'])
+    SYMBOLS = instrumentDf['Symbol']
 
     instrument_token_list = instrument_token_manager.get_instrument_tokens()
-    if instrument_token_list is None:
-        print("Instrument tokens not loaded.")
-        raise SystemExit(1)
-
-    instrument_token = get_instrument_token(instrument_token_list, SYMBOL)
-    if instrument_token is None:
-        print(f"Could not find instrument token for {SYMBOL}")
-        raise SystemExit(1)
+    instrument_tokens_map = {sym: get_instrument_token(instrument_token_list, sym) for sym in SYMBOLS}
 
     # ----- Consistent params (match your training_agent) -----
-    TIMEFRAME_STR   = 5           # for artifact folder naming
-    KITE_INTERVAL   = "5minute"      # Kite API interval name
-
+    TIMEFRAME_STR   = cfg.get('training', {}).get('timeframe', "15m")           # for selected TIMEFRAME
+    KITE_INTERVAL   = cfg.get('training', {}).get('interval', "15minute")       # Kite API interval name
     LOOK_BACK       = cfg.get('training', {}).get('look_back', 90)  # keep in sync with training
     candle_type = cfg['data'].get("candle_type", "candle")
-    # ----- Ensure artifacts exist; if not, TRAIN ONCE and save final model/scaler/threshold -----
-    art_dir = artifacts_dir(SYMBOL, f'{TIMEFRAME_STR}m', root="artifacts",candle_type=candle_type)
-    model, scaler, threshold = load_final_artifacts(art_dir)
+    ensure_artifacts_for_symbols(kite, instrument_tokens_map, SYMBOLS, LOOK_BACK, KITE_INTERVAL, cfg, TIMEFRAME_STR,candle_type)
 
-    if model is None or scaler is None or threshold is None:
-        print("Final artifacts not found -> training once...")
-        # Pull a decent history window for training
-        raw = fetch_recent_from_kite(kite, instrument_token, days=90, interval=KITE_INTERVAL)
-        if raw is None or len(raw) < 2000:
-            print("Not enough history from Kite to train. Aborting.")
-            raise SystemExit(1)
-
-        # Build HA + indicators
-        if candle_type == "ha":
-            df = build_features_for_ha(raw)
-        else:
-            df = build_features(raw)
-        # Train & save final artifacts (your train_model_new already saves them)
-        # If your signature accepts instrument/timeframe/out_root, pass them; otherwise it will use its defaults.
-        try:
-            # Preferred signature (instrument-aware)
-            train_model_new(
-                df,
-                instrument=SYMBOL,
-                train_window_size=cfg['training'].get('train_window_size', 500),
-                test_window_size=cfg['training'].get('test_window_size', 100),
-                look_back=LOOK_BACK,
-                epochs=cfg['training'].get('epochs', 50),
-                batch_size=cfg['training'].get('batch_size', 64),
-                patience=cfg['training'].get('patience', 8),
-                use_gru=True,
-                timeframe=f'{TIMEFRAME_STR}m',
-                out_root="artifacts",
-                candle_type = candle_type
-            )
-        except TypeError:
-            # Backward-compat signature from older file (no instrument param)
-            print("error occurred during training the data")
-
-        # Reload artifacts
+    # Pre-load artifacts in memory (faster in the loop)
+    per_symbol = {}
+    for sym in SYMBOLS:
+        art_dir = artifacts_dir(sym, TIMEFRAME_STR, root="artifacts",candle_type=candle_type)
         model, scaler, threshold = load_final_artifacts(art_dir)
+        if model is None or scaler is None or threshold is None:
+            print(f"[WARN] {sym}: missing artifacts; will skip in loop.")
+            continue
+        per_symbol[sym] = {
+            "model": model,
+            "scaler": scaler,
+            "threshold": threshold,
+            "pos": PaperPosition()
+        }
 
-    if model is None or scaler is None:
-        print("Failed to load trained artifacts.")
+    if not per_symbol:
+        print("No symbols with loaded artifacts. Exiting.")
         raise SystemExit(1)
 
-    print(f"Loaded final artifacts for {SYMBOL}: threshold={threshold:.3f}, look_back={LOOK_BACK}")
-
-    # ----- LIVE LOOP (predict on each closed 15m candle) -----
+    # Live loop — on each bar close, scan all symbols
     last_close = None
-    print(f"\nStarting live {TIMEFRAME_STR} prediction loop (paper)…\n")
+    print(f"\nStarting LIVE loop for {len(per_symbol)} symbols at interval={KITE_INTERVAL}…\n")
     while True:
-        # 1) Wait for next close
-        last_close = wait_for_next_close(last_close,TIMEFRAME_STR)
-        # 2) Fetch recent data (enough for indicators + look_back)
-        raw = fetch_recent_from_kite(kite, instrument_token, days=10, interval=KITE_INTERVAL)
-        if raw is None or len(raw) == 0:
-            print("No data returned from Kite; retrying.")
-            time.sleep(5)
-            continue
-        # 3) Build features consistently with training
-        feat_df = build_features(raw)
-        # 4) Predict
-        pred, prob_up, last_price = latest_prediction(model, scaler, feat_df, LOOK_BACK, threshold)
-        if pred is None:
-            print("Not enough rows after feature calc; waiting next bar.")
-            time.sleep(2)
-            continue
-        print(pred)
+        last_close = wait_for_next_close(
+            last_close)  # works for both 5m/15m if boundaries align; adjust if you have a separate 5m waiter
+
         ts_str = last_close.strftime("%Y-%m-%d %H:%M")
-        decision = "BUY" if pred == 1 else "NO-TRADE"
-        print(f"[{ts_str} IST] {SYMBOL}  Prob(UP)={prob_up:.3f}  thr={threshold:.3f}  => {decision}  last={last_price:.2f}")
+        # Iterate all symbols each bar
+        for sym, stuff in per_symbol.items():
+            token = instrument_tokens_map.get(sym)
+            if token is None:
+                continue
 
-        # 5) (Optional) Here’s where you’d call your paper/real order functions
-        # if pred == 1:
-        #     place_paper_buy(SYMBOL, qty, sl, tp)  # integrate later
+            # Fetch enough history for features + lookback
+            raw = fetch_recent_from_kite(kite, token, days=30, interval=KITE_INTERVAL)
+            if raw is None or len(raw) < LOOK_BACK + 100:
+                print(f"[{ts_str}] {sym}: insufficient rows.")
+                continue
 
-        # Small pause to avoid tight spin loops
+            feat_df = build_features(raw)
+
+            pred, prob_up, last_price = latest_prediction(
+                stuff["model"], stuff["scaler"], feat_df, LOOK_BACK, stuff["threshold"]
+            )
+            if pred is None:
+                print(f"[{ts_str}] {sym}: not enough rows after features.")
+                continue
+
+            # Manage exits first
+            atr_val = float(feat_df["ATR14"].iloc[-1]) if "ATR14" in feat_df.columns else np.nan
+            if stuff["pos"].is_open:
+                closed = manage_exit(stuff["pos"], last_price, sym)
+                if closed:
+                    # Position is closed; fall through to consider re-entry next lines
+                    pass
+
+            decision = "BUY" if pred == 1 else "NO-TRADE"
+            print(
+                f"[{ts_str} IST] {sym}  Prob(UP)={prob_up:.3f} thr={stuff['threshold']:.3f} => {decision}  last={last_price:.2f}")
+
+            # Entry rule (paper): BUY on 1, one position at a time
+            if pred == 1 and (not stuff["pos"].is_open):
+                qty, sl, tp = atr_sizing(last_price, atr_val,
+                                         equity_rs=cfg.get("risk", {}).get("equity_rs", 100000.0),
+                                         risk_pct=cfg.get("risk", {}).get("risk_pct", 0.005),
+                                         atr_mult_sl=cfg.get("risk", {}).get("atr_mult_sl", 1.5),
+                                         r_mult_tp=cfg.get("risk", {}).get("r_mult_tp", 2.0),
+                                         lot_size=cfg.get("risk", {}).get("lot_size", 1))
+                stuff["pos"].is_open = True
+                stuff["pos"].entry = last_price
+                stuff["pos"].qty = qty
+                stuff["pos"].sl = sl
+                stuff["pos"].tp = tp
+                stuff["pos"].open_time = ts_str
+                print(f"[PAPER] BUY {sym} x{qty} @ {last_price:.2f} | SL={sl:.2f} TP={tp:.2f}")
+
+        # Small pause to avoid tight spin
         time.sleep(2)
