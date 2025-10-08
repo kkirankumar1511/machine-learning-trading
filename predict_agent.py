@@ -2,24 +2,31 @@ import numpy as np
 import pandas as pd
 
 
-def latest_prediction(model, scaler, df_feat: pd.DataFrame, look_back: int, threshold: float):
-    FEATURES = [
-        'HA_open', 'HA_low', 'HA_high', 'HA_close',
-        'rsi', 'RSI21', 'macd', 'macdsignal', 'macdhist', 'macdhist_slope',
-        'ATR14', 'ema20', 'ema50', 'ha_body_ratio',
-        'RSI21_diff', 'MACD_hist_slope', 'Close_over_EMA20', 'trend_strength'
-    ]
+def latest_prediction(model, scaler, df_feat: pd.DataFrame, look_back: int, threshold: float,candle_type:str):
 
-    """
-    Scale features with saved scaler, build last look_back window, predict.
-    Returns (pred_label, prob_up, last_price).
-    """
+    # ---- Feature set ----
+    if candle_type == 'ha':
+        feature_columns = [
+            'HA_open', 'HA_low', 'HA_high', 'HA_close',
+            'rsi', 'RSI21', 'macd', 'macdsignal', 'macdhist', 'macdhist_slope',
+            'ATR14', 'ema20', 'ema50', 'ha_body_ratio',
+            'RSI21_diff', 'MACD_hist_slope', 'Close_over_EMA20', 'trend_strength',
+            'ema20_slope', 'ema50_slope', 'RSI21_diff', 'macdhist_accel3', 'atr_ratio', 'ret_3', 'ret_5', 'ret_10'
+        ]
+    else:
+        feature_columns = [
+            'open', 'low', 'high', 'close',
+            'rsi', 'RSI21', 'macd', 'macdsignal', 'macdhist', 'macdhist_slope',
+            'ATR14', 'ema20', 'ema50', 'ha_body_ratio',
+            'RSI21_diff', 'MACD_hist_slope', 'Close_over_EMA20', 'trend_strength',
+            'ema20_slope', 'ema50_slope', 'RSI21_diff', 'macdhist_accel3', 'atr_ratio', 'ret_3', 'ret_5', 'ret_10'
+        ]
 
-    df_feat = df_feat.dropna(subset=FEATURES).copy()
+    df_feat = df_feat.dropna(subset=feature_columns).copy()
     if len(df_feat) < look_back + 1:
         return None, None, None
 
-    X_all = scaler.transform(df_feat[FEATURES].values)
+    X_all = scaler.transform(df_feat[feature_columns].values)
     X_seq = X_all[-look_back:]                  # last window
     X_seq = np.expand_dims(X_seq, axis=0)       # (1, look_back, F)
 

@@ -292,13 +292,9 @@ def evaluate_trades_on_test(
 
         rows.append({
             "signal_time": sig_ts_obj,
-            "signal_time_ist": _to_ist_str(ts_ist[sig_pos]),
             "entry_time": entry_ts_obj,
-            "entry_time_ist": _to_ist_str(ts_ist[entry_pos]),
             "exit_time": exit_ts_obj,
-            "exit_time_ist": _to_ist_str(ts_ist[exit_pos]),
             "holding_duration_min": (exit_ts_obj - entry_ts_obj).total_seconds() / 60.0,
-
             "entry_price": round(entry_px, 4),
             "exit_price": round(exit_px, 4),
             "atr": round(atr_val, 6) if not np.isnan(atr_val) else None,

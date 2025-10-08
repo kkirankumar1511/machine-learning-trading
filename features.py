@@ -137,20 +137,51 @@ def build_features_for_ha(df_ohlc: pd.DataFrame) -> pd.DataFrame:
         ha["trend_strength"] = ha["ema20"] / ha["ema50"]
     return ha
 
+def add_derived_features(df: pd.DataFrame) -> pd.DataFrame:
+    d = df.copy()
+    price = d["close"] if "close" in d.columns else d["HA_close"]
+
+    # EMAs / RSI deltas
+    for col in ["ema20","ema50","RSI21","macdhist"]:
+        if col in d:
+            d[f"{col}_slope"] = d[col].pct_change()
+            d[f"{col}_diff"]  = d[col].diff()
+
+    # MACD hist accel
+    if "macdhist" in d:
+        d["macdhist_accel3"] = d["macdhist"].diff(3)
+
+    # Volatility context
+    if "ATR14" in d:
+        with np.errstate(divide='ignore', invalid='ignore'):
+            d["atr_ratio"] = d["ATR14"] / price
+            d["ha_body_norm"] = d.get("ha_body_ratio", 0) / d["atr_ratio"].replace(0, np.nan)
+
+    # Price momentum
+    d["ret_3"]  = price.pct_change(3)
+    d["ret_5"]  = price.pct_change(5)
+    d["ret_10"] = price.pct_change(10)
+
+    return d
+
+
+
 def build_features(df_ohlc: pd.DataFrame) -> pd.DataFrame:
     """
     1) Heikin-Ashi from OHLC
     2) TA indicators (must output the same feature set you trained with)
     """
-    ha = add_technical_indicators(df_ohlc)
+    df = add_technical_indicators(df_ohlc)
+    df = add_derived_features(df)
+    close_price = df_ohlc["close"] if "close" in df_ohlc.columns else df_ohlc["HA_close"]
     # Optional extras if your feature function doesn’t add them already
-    if "RSI21" in ha.columns and "RSI21_diff" not in ha.columns:
-        ha["RSI21_diff"] = ha["RSI21"].diff()
-    if "macdhist" in ha.columns and "MACD_hist_slope" not in ha.columns:
-        ha["MACD_hist_slope"] = ha["macdhist"].diff()
-    if "ema20" in ha.columns and "Close_over_EMA20" not in ha.columns:
-        ha["Close_over_EMA20"] = ha["close"] / ha["ema20"]
-    if "ema20" in ha.columns and "ema50" in ha.columns and "trend_strength" not in ha.columns:
-        ha["trend_strength"] = ha["ema20"] / ha["ema50"]
-    return ha
+    if "RSI21" in df.columns and "RSI21_diff" not in df.columns:
+        df["RSI21_diff"] = df["RSI21"].diff()
+    if "macdhist" in df.columns and "MACD_hist_slope" not in df.columns:
+        df["MACD_hist_slope"] = df["macdhist"].diff()
+    if "ema20" in df.columns and "Close_over_EMA20" not in df.columns:
+        df["Close_over_EMA20"] = df['close'] / df["ema20"]
+    if "ema20" in df.columns and "ema50" in df.columns and "trend_strength" not in df.columns:
+        df["trend_strength"] = df["ema20"] / df["ema50"]
+    return df
 

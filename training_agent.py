@@ -7,7 +7,7 @@ from sklearn.utils import compute_class_weight
 
 from config import load_config
 from data_loader import fetch_recent_from_kite
-from features import build_features
+from features import build_features, build_features_for_ha
 from trade_eval import evaluate_trades_on_test, write_trade_csv
 from trade_filter_criteria import filter_long_conditions
 from utils import save_json, save_threshold, _date_str, _ensure_dir, save_model, save_scaler, artifacts_dir, \
@@ -119,6 +119,19 @@ def make_target_next_candle_for_ha(df: pd.DataFrame, horizon: int = 1) -> pd.Dat
     d = d.dropna(subset=["Future_HA_close"]).copy()
     return d
 
+def make_target_move_horizon(df: pd.DataFrame, horizon: int = 5, min_move: float = 0.002):
+    """
+    Binary label: 1 if forward return over 'horizon' bars exceeds +min_move
+    (e.g., +0.2%), else 0. This raises SNR vs. raw next-bar direction.
+    """
+    d = df.copy()
+    d["future_close"] = d["close"].shift(-horizon) if "close" in d.columns else d["HA_close"].shift(-horizon)
+    base = d["close"] if "close" in d.columns else d["HA_close"]
+    fr = (d["future_close"] - base) / base
+    d["Target"] = (fr > min_move).astype(int)
+    d = d.dropna(subset=["future_close"])
+    return d
+
 
 def make_target_with_margin_for_ha(df: pd.DataFrame, horizon: int = 1, margin: float = 0.002):
     d = df.copy()
@@ -170,6 +183,21 @@ def make_target_majority_next_k(df, k: int = 5, q: int | None = None):
     d = d.iloc[:-k].copy()
     return d
 
+def regime_mask(df: pd.DataFrame,
+                min_rsi: float = 52,
+                ema_fast: str = "ema20",
+                ema_slow: str = "ema50",
+                atr_col: str = "ATR14",
+                min_vol_ratio: float = 0.0018):  # 18 bps
+    ok = np.ones(len(df), dtype=bool)
+    if "RSI21" in df: ok &= (df["RSI21"].values >= min_rsi)
+    if ema_fast in df and ema_slow in df: ok &= (df[ema_fast].values > df[ema_slow].values)
+    if atr_col in df and ("close" in df or "HA_close" in df):
+        close_col = "close" if "close" in df else "HA_close"
+        with np.errstate(divide='ignore', invalid='ignore'):
+            vr = df[atr_col].values / df[close_col].values
+        ok &= np.nan_to_num(vr, nan=0.0) >= min_vol_ratio
+    return ok
 
 def train_model_new(
     df,
@@ -195,7 +223,7 @@ def train_model_new(
     df = ensure_datetime_index(df)
     # ---- Target: 3-of-next-5 up ----
     df = make_target_majority_next_k(df, k=5, q=3)
-    #df = make_target_with_margin(df,3)
+    #df = make_target_move_horizon(df,5,min_move=0.003)
     feature_columns = None
     # ---- Feature set ----
     if candle_type == 'ha':
@@ -203,14 +231,16 @@ def train_model_new(
             'HA_open','HA_low','HA_high','HA_close',
             'rsi','RSI21','macd','macdsignal','macdhist','macdhist_slope',
             'ATR14','ema20','ema50','ha_body_ratio',
-            'RSI21_diff','MACD_hist_slope','Close_over_EMA20','trend_strength'
+            'RSI21_diff','MACD_hist_slope','Close_over_EMA20','trend_strength',
+            'ema20_slope', 'ema50_slope', 'RSI21_diff', 'macdhist_accel3', 'atr_ratio', 'ret_3', 'ret_5', 'ret_10'
         ]
     else:
         feature_columns = [
             'open', 'low', 'high', 'close',
             'rsi', 'RSI21', 'macd', 'macdsignal', 'macdhist', 'macdhist_slope',
             'ATR14', 'ema20', 'ema50', 'ha_body_ratio',
-            'RSI21_diff', 'MACD_hist_slope', 'Close_over_EMA20', 'trend_strength'
+            'RSI21_diff', 'MACD_hist_slope', 'Close_over_EMA20', 'trend_strength',
+            'ema20_slope', 'ema50_slope', 'RSI21_diff', 'macdhist_accel3', 'atr_ratio', 'ret_3', 'ret_5', 'ret_10'
         ]
     feature_columns = [c for c in feature_columns if c in df.columns]
     target_column = 'Target'
@@ -257,6 +287,13 @@ def train_model_new(
         # ---- Scale on train only ----
         scaler = RobustScaler()
         scaler.fit(train_df[feature_columns])
+
+        # train & predict only when trend/volatility present
+        train_mask = regime_mask(train_df, min_rsi=52, min_vol_ratio=0.0018)
+        if train_mask.mean() < 0.2:  # don't starve training; relax if too strict
+            train_mask = np.ones(len(train_df), dtype=bool)
+
+        train_df = train_df.loc[train_mask]
 
         # Save scaler now (so checkpoint exists even if training stops)
         if save_per_fold:
@@ -555,7 +592,11 @@ def ensure_artifacts_for_symbols(kite, instrument_tokens_map, symbols, look_back
             print(f"  -> Not enough history for {sym} (got {0 if raw is None else len(raw)} rows), skipping.")
             continue
 
-        df = build_features(raw)
+        if candle_type == "ha":
+            df = build_features_for_ha(raw)
+        else:
+            df = build_features(raw)
+
         df = ensure_datetime_index(df)
 
         train_model_new(

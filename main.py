@@ -89,8 +89,10 @@ if __name__ == "__main__":
             if raw is None or len(raw) < LOOK_BACK + 100:
                 print(f"[{ts_str}] {sym}: insufficient rows.")
                 continue
-
-            feat_df = build_features(raw)
+            if candle_type == "ha":
+                feat_df = build_features_for_ha(raw)
+            else:
+                feat_df = build_features(raw)
 
             pred, prob_up, last_price = latest_prediction(
                 stuff["model"], stuff["scaler"], feat_df, LOOK_BACK, stuff["threshold"]
