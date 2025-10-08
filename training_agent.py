@@ -1,6 +1,12 @@
 # ===== SPEED SWITCH (optional) =====
+from datetime import datetime, timedelta, timezone
+import os
+
 from keras.src.layers import LSTM
 from sklearn.utils import compute_class_weight
+
+from config import load_config
+from utils import save_json, save_threshold, _date_str, _ensure_dir, save_model, save_scaler
 
 FAST_MODE = True
 MIXED_PRECISION = True  # set False if you run CPU-only and see warnings
@@ -16,7 +22,7 @@ from tensorflow.keras import Sequential, Input
 from tensorflow.keras.layers import GRU, Dropout, Dense, LayerNormalization
 from tensorflow.keras.callbacks import EarlyStopping, ReduceLROnPlateau
 
-from sklearn.preprocessing import MinMaxScaler, StandardScaler
+from sklearn.preprocessing import MinMaxScaler, StandardScaler , RobustScaler
 from sklearn.metrics import accuracy_score, precision_score, recall_score, confusion_matrix, f1_score, \
     precision_recall_curve
 
@@ -28,55 +34,15 @@ if FAST_MODE and MIXED_PRECISION:
     except Exception:
         pass  # harmless if not supported
 
-def find_best_threshold_constrained(y_true, y_prob, min_recall=0.65, beta=0.7):
-    """
-    Pick threshold that maximizes F_beta (beta<1 favors precision),
-    but only among thresholds where recall >= min_recall.
-    Falls back to global best F_beta if none meet the recall floor.
-    """
-    y_true = np.asarray(y_true).reshape(-1).astype(int)
-    y_prob = np.asarray(y_prob).reshape(-1).astype(float)
-
+def find_best_threshold_fbeta(y_true, y_prob, beta=0.9):
+    y_true = np.asarray(y_true, dtype=int).ravel()
+    y_prob = np.asarray(y_prob, dtype=float).ravel()
     prec, rec, thr = precision_recall_curve(y_true, y_prob)
-    # thresholds array has length len(prec)-1; align to metrics (drop the first point at recall=1.0)
-    valid = np.arange(len(thr))
-    P, R = prec[1:], rec[1:]
-    T = thr
-
-    # F_beta (beta<1 emphasizes precision)
-    beta2 = beta * beta
-    fbeta = (1 + beta2) * P * R / np.clip(beta2 * P + R, 1e-8, None)
-
-    # apply recall floor
-    mask = R >= min_recall
-    if mask.any():
-        idx = np.nanargmax(fbeta[mask])
-        sel = np.flatnonzero(mask)[idx]
-    else:
-        # fallback: best overall fbeta
-        sel = int(np.nanargmax(fbeta))
-
-    best_thr = float(T[sel])
-    best_prec = float(P[sel])
-    best_rec  = float(R[sel])
-    best_fbeta = float(fbeta[sel])
-    return best_thr, best_prec, best_rec, best_fbeta
-
-
-def apply_rule_filter(df_window, preds, rsi_col='RSI21', ema_col='ema20',
-                      min_rsi=55.0, require_above_ema=True):
-    """
-    Optional precision booster: convert some 1s to 0s unless basic trend conditions hold.
-    df_window: DataFrame aligned to preds (same length as pred array)
-    """
-    preds = preds.astype(int).copy()
-    mask = preds == 1
-    if mask.any():
-        rsi_ok = df_window[rsi_col].values >= min_rsi if rsi_col in df_window else np.ones_like(preds, dtype=bool)
-        ema_ok = (df_window['HA_close'].values >= df_window[ema_col].values) if require_above_ema and ema_col in df_window else np.ones_like(preds, dtype=bool)
-        keep = rsi_ok & ema_ok
-        preds[mask & (~keep)] = 0
-    return preds
+    P, R, T = prec[1:], rec[1:], thr  # align
+    b2 = beta * beta
+    fbeta = (1 + b2) * P * R / np.clip(b2 * P + R, 1e-8, None)
+    idx = int(np.nanargmax(fbeta))
+    return float(T[idx]), float(P[idx]), float(R[idx]), float(fbeta[idx])
 
 
 def create_classification_dataset(features, target, look_back=1):
@@ -140,6 +106,15 @@ def create_classification_model_GRU(look_back, n_features):
     )
     return model
 
+def make_target_next_candle(df: pd.DataFrame, horizon: int = 1) -> pd.DataFrame:
+    d = df.copy()
+    d["Future_HA_close"] = d["HA_close"].shift(-horizon)
+    d["Target"] = (d["Future_HA_close"] > d["HA_close"]).astype(int)
+    # drop the tail rows with NaNs created by shift
+    d = d.dropna(subset=["Future_HA_close"]).copy()
+    return d
+
+
 def make_target_with_margin(df: pd.DataFrame, horizon: int = 1, margin: float = 0.002):
     d = df.copy()
     d["Future_HA_close"] = d["HA_close"].shift(-horizon)
@@ -172,27 +147,45 @@ def make_target_majority_next_k(df, k: int = 5, q: int | None = None):
 
 def train_model_new(
     df,
-    train_window_size: int = 500,   # was 1000
-    test_window_size: int  = 100,    # was 200
-    look_back: int         = 60,    # was 90
-    val_frac: float        = 0.15,  # validation slice from the tail of train sequences
-    epochs: int            = 70,
-    batch_size: int        = 128,
+    instrument,
+    train_window_size: int = 500,
+    test_window_size: int  = 100,
+    look_back: int         = 90,
+    val_frac: float        = 0.15,
+    epochs: int            = 50,
+    batch_size: int        = 64,
     patience: int          = 8,
-    use_gru: bool          = True,  # toggle between your GRU/LSTM builders
+    use_gru: bool          = True,
+    timeframe: str         = "15m",
+    out_root: str          = "artifacts",
+    save_per_fold: bool    = False,
+    candle_type: str = "candle"
 ):
+    cfg = load_config()
+    data_cfg = cfg.get('data', {})
+    train_cfg = cfg.get('training', {})
+
     df = df.copy()
 
-    # ---- Build "3 of next 5 up" target on Heikin-Ashi ----
+    # ---- Target: 3-of-next-5 up ----
     df = make_target_majority_next_k(df, k=5, q=3)
-
+    #df = make_target_with_margin(df,3)
+    feature_columns = None
     # ---- Feature set ----
-    feature_columns = [
-        'HA_open','HA_low','HA_high','HA_close',
-        'rsi','RSI21','macd','macdsignal','macdhist','macdhist_slope',
-        'ATR14','ema20','ema50','ha_body_ratio',
-        'RSI21_diff','MACD_hist_slope','Close_over_EMA20','trend_strength'
-    ]
+    if candle_type == 'ha':
+        feature_columns = [
+            'HA_open','HA_low','HA_high','HA_close',
+            'rsi','RSI21','macd','macdsignal','macdhist','macdhist_slope',
+            'ATR14','ema20','ema50','ha_body_ratio',
+            'RSI21_diff','MACD_hist_slope','Close_over_EMA20','trend_strength'
+        ]
+    else:
+        feature_columns = [
+            'open', 'low', 'high', 'close',
+            'rsi', 'RSI21', 'macd', 'macdsignal', 'macdhist', 'macdhist_slope',
+            'ATR14', 'ema20', 'ema50', 'ha_body_ratio',
+            'RSI21_diff', 'MACD_hist_slope', 'Close_over_EMA20', 'trend_strength'
+        ]
     feature_columns = [c for c in feature_columns if c in df.columns]
     target_column = 'Target'
 
@@ -202,12 +195,19 @@ def train_model_new(
     print("Feature columns being used:", feature_columns)
     print(df[[target_column]].value_counts(normalize=True).rename("proportion"))
 
-    all_predictions, all_actuals = [], []
+    # ---- Output dirs ----
+    OUT_DIR = os.path.join(out_root, str(instrument).replace("/", "_"), timeframe)
+    _ensure_dir(OUT_DIR)
 
-    # number of folds
+    all_predictions, all_actuals = [], []
+    per_fold_meta = []
+    tuned_thresholds = []
+
+    # ---- Walk-forward splits ----
     n_splits = (len(df) - train_window_size) // test_window_size
     print(f"\nNumber of walk-forward splits: {n_splits}")
 
+    global scaler, model
     for i in range(n_splits):
         start_idx     = i * test_window_size
         train_end_idx = start_idx + train_window_size
@@ -215,27 +215,37 @@ def train_model_new(
         if test_end_idx > len(df):
             break
 
-        print(f"\n--- Split {i + 1}/{n_splits} "
-              f"[train {start_idx}:{train_end_idx} | test {train_end_idx}:{test_end_idx}] ---")
+        if save_per_fold:
+            tr_start = _date_str(df.index[start_idx])
+            tr_end   = _date_str(df.index[train_end_idx - 1])
+            fold_id  = f"fold_{i:03d}_{tr_start}_{tr_end}"
+            FOLD_DIR = os.path.join(OUT_DIR, fold_id)
+            _ensure_dir(FOLD_DIR)
+            print(f"\n--- Split {i + 1}/{n_splits} [{fold_id}] ---")
+        else:
+            print(f"\n--- Split {i + 1}/{n_splits} ---")
 
         train_df = df.iloc[start_idx:train_end_idx]
         test_df  = df.iloc[train_end_idx:test_end_idx]
 
         # ---- Scale on train only ----
-        scaler = MinMaxScaler()
+        scaler = RobustScaler()
         scaler.fit(train_df[feature_columns])
-        X_train_scaled = scaler.transform(train_df[feature_columns])
 
-        # test needs look_back context from end of train
+        # Save scaler now (so checkpoint exists even if training stops)
+        if save_per_fold:
+            save_scaler(scaler, os.path.join(FOLD_DIR, "scaler.pkl"))
+
+        X_train_scaled = scaler.transform(train_df[feature_columns])
         context_df = train_df.iloc[-look_back:]
         combined_test_df = pd.concat([context_df, test_df], axis=0)
         X_test_scaled = scaler.transform(combined_test_df[feature_columns])
 
-        # targets (1D)
+        # Targets
         y_train_raw = train_df[target_column].values.reshape(-1)
         y_test_raw  = combined_test_df[target_column].values.reshape(-1)
 
-        # ---- Build sequences ----
+        # Sequences
         trainX, trainY = create_classification_dataset(X_train_scaled, y_train_raw, look_back)
         testX,  testY  = create_classification_dataset(X_test_scaled,  y_test_raw,  look_back)
 
@@ -243,24 +253,23 @@ def train_model_new(
             print("Warning: insufficient sequences in this split. Skipping.")
             continue
 
-        # ---- Temporal validation slice from tail of train sequences ----
+        # Temporal validation split
         val_size = max(1, int(len(trainX) * val_frac))
         Xtr_fit, Ytr_fit = trainX[:-val_size], trainY[:-val_size]
         Xval,    Yval    = trainX[-val_size:], trainY[-val_size:]
 
-        # ---- Build model ----
+        # Model
         model = create_classification_model_GRU(look_back, len(feature_columns)) if use_gru \
                 else create_classification_model(look_back, len(feature_columns))
 
-        # ---- Callbacks ----
+        # Callbacks
         cbs = [
             EarlyStopping(monitor='val_loss', patience=patience, restore_best_weights=True),
             ReduceLROnPlateau(monitor='val_loss', factor=0.5, patience=max(2, patience//2), min_lr=1e-5, verbose=0),
         ]
 
-        # ---- Class weights (balanced) ----
+        # Class weights
         try:
-            # you already imported compute_class_weight at top-level
             classes = np.array([0, 1])
             weights = compute_class_weight(class_weight='balanced', classes=classes, y=Ytr_fit)
             class_weights = {0: float(weights[0]), 1: float(weights[1])}
@@ -268,12 +277,12 @@ def train_model_new(
             print("Class weight computation failed, using 1.0:", e)
             class_weights = {0: 1.0, 1: 1.0}
 
-        # ---- tf.data pipelines ----
+        # tf.data pipelines
         train_ds = tf.data.Dataset.from_tensor_slices((Xtr_fit, Ytr_fit)).cache().batch(batch_size).prefetch(tf.data.AUTOTUNE)
         val_ds   = tf.data.Dataset.from_tensor_slices((Xval,    Yval)).batch(batch_size).prefetch(tf.data.AUTOTUNE)
         test_ds  = tf.data.Dataset.from_tensor_slices((testX,   testY)).batch(batch_size).prefetch(tf.data.AUTOTUNE)
 
-        # ---- Train ----
+        # Train
         model.fit(train_ds,
                   validation_data=val_ds,
                   epochs=epochs,
@@ -281,187 +290,180 @@ def train_model_new(
                   class_weight=class_weights,
                   verbose=1)
 
-        # ---- Tune threshold on validation (favor precision, keep recall floor) ----
+        # Threshold (F_beta with slight precision bias)
         val_prob = model.predict(val_ds, verbose=0).ravel()
+        best_thr, best_p, best_r, best_f = find_best_threshold_fbeta(Yval, val_prob, beta=0.9)
+        tuned_thresholds.append(best_thr)
+        print(f"  Selected threshold={best_thr:.3f}  (val P={best_p:.3f}, R={best_r:.3f}, Fβ(0.9)={best_f:.3f})")
 
-        # e.g., require at least 0.65 recall, weight precision via beta=0.7 (tweak to taste)
-        best_thr, best_p, best_r, best_f = find_best_threshold_constrained(
-            Yval, val_prob, min_recall=0.65, beta=0.7
-        )
-        print(
-            f"  Selected threshold={best_thr:.3f}  (val Precision={best_p:.3f}, Recall={best_r:.3f}, F_beta(0.7)={best_f:.3f})")
+        if save_per_fold:
+            save_threshold(best_thr, os.path.join(FOLD_DIR, "threshold.txt"))
 
-        # ---- Predict on test with tuned threshold ----
+        # Predict test
         test_prob = model.predict(test_ds, verbose=0).ravel()
         test_pred = (test_prob >= best_thr).astype(int)
 
-        # (Optional) precision booster: rule-based filter on predictions
-        # Build a DataFrame aligned with test sequences' last timestamps to filter by RSI/EMA
-        # We need the same rows used for testY (the last row of each test sequence).
-        # Reconstruct the last timestamps from combined_test_df:
-        test_seq_end_idx = combined_test_df.index[look_back:]  # aligns with testX/testY
-        test_meta = combined_test_df.loc[test_seq_end_idx, :]  # grab columns to use in filter
+        # Per-fold metrics
+        fold_acc  = accuracy_score(testY, test_pred)
+        fold_prec = precision_score(testY, test_pred, zero_division=0)
+        fold_rec  = recall_score(testY, test_pred, zero_division=0)
+        fold_f1   = f1_score(testY, test_pred, zero_division=0)
+        print(f"  Fold metrics -> Acc={fold_acc:.3f} Prec={fold_prec:.3f} Rec={fold_rec:.3f} F1={fold_f1:.3f}")
 
-        # Apply filter (tune min_rsi or disable EMA requirement as needed)
-        test_pred = apply_rule_filter(
-            test_meta, test_pred,
-            rsi_col='RSI21', ema_col='ema20',
-            min_rsi=55.0, require_above_ema=True
-        )
-
+        # Collect
         all_predictions.extend(test_pred.tolist())
         all_actuals.extend(testY.reshape(-1).tolist())
 
-    print("\nWalk-forward validation finished.")
+        # Save model
+        if save_per_fold:
+            save_model(model, os.path.join(FOLD_DIR, "model.keras"))
 
+            # Save meta
+            meta = {
+                "instrument": instrument,
+                "timeframe": timeframe,
+                "fold_id": fold_id,
+                "train_index": [int(start_idx), int(train_end_idx-1)],
+                "test_index":  [int(train_end_idx), int(test_end_idx-1)],
+                "train_dates": {"start": tr_start, "end": tr_end},
+                "test_dates":  {
+                    "start": _date_str(df.index[train_end_idx]),
+                    "end":   _date_str(df.index[test_end_idx-1])
+                },
+                "look_back": look_back,
+                "val_frac": val_frac,
+                "epochs": epochs,
+                "batch_size": batch_size,
+                "patience": patience,
+                "class_weights": class_weights,
+                "features": feature_columns,
+                "best_threshold": float(best_thr),
+                "val_best_P": float(best_p),
+                "val_best_R": float(best_r),
+                "val_best_Fbeta_0p9": float(best_f),
+                "fold_metrics": {
+                    "accuracy": float(fold_acc),
+                    "precision": float(fold_prec),
+                    "recall": float(fold_rec),
+                    "f1": float(fold_f1),
+                }
+            }
+            save_json(meta, os.path.join(FOLD_DIR, "meta.json"))
+            per_fold_meta.append(meta)
+
+    # ---- Aggregate CV metrics ----
     if len(all_actuals) == 0:
         print("No test samples collected. Increase data length or adjust windows.")
         return
 
-    # ---- Final metrics ----
     acc  = accuracy_score(all_actuals, all_predictions)
     prec = precision_score(all_actuals, all_predictions, zero_division=0)
     rec  = recall_score(all_actuals, all_predictions, zero_division=0)
     f1_  = f1_score(all_actuals, all_predictions, zero_division=0)
 
-    print("\n--- Overall Classification Metrics ---")
+    print("\n=== Walk-Forward CV (fixed windows) ===")
     print(f"Accuracy:  {acc:.4f}")
     print(f"Precision: {prec:.4f}")
     print(f"Recall:    {rec:.4f}")
     print(f"F1-score:  {f1_:.4f}")
 
-    # ---- Confusion Matrix ----
-    cm = confusion_matrix(all_actuals, all_predictions)
-    plt.figure(figsize=(8, 6))
-    sns.heatmap(cm, annot=True, fmt='d', cmap='Blues',
-                xticklabels=['Down/Flat (0)', 'Up (1)'],
-                yticklabels=['Down/Flat (0)', 'Up (1)'])
-    plt.xlabel('Predicted'); plt.ylabel('Actual')
-    plt.title('Confusion Matrix (WFV, 3-of-5 Up)')
-    plt.tight_layout(); plt.show()
+    median_thr = float(np.median(tuned_thresholds)) if tuned_thresholds else 0.5
+    summary = {
+        "instrument": instrument,
+        "timeframe": timeframe,
+        "n_folds": len(per_fold_meta),
+        "overall_metrics": {"accuracy": float(acc), "precision": float(prec), "recall": float(rec), "f1": float(f1_)},
+        "median_threshold": median_thr,
+        "folds": per_fold_meta,
+        "saved_at": datetime.utcnow().isoformat() + "Z"
+    }
+    save_json(summary, os.path.join(OUT_DIR, "summary.json"))
+    print(f"\nSaved summary -> {os.path.join(OUT_DIR, 'summary.json')}")
 
-
-
-
-def train_model(df):
-    # --- Target ---
-    df = make_target_with_margin(df)
-    print(df["Target"].value_counts())
-    print(df["Target"].value_counts(normalize=True))
-    #df["Target"] = (df["HA_close"] > df["HA_open"]).astype(int)
-    feature_columns = [
-        'HA_open', 'HA_high', 'HA_low', 'HA_close',
-        'RSI21', 'macd', 'macdsignal', 'macdhist', 'macdhist_slope',
-        'ATR14', 'ema20', 'ema50', 'ha_body_ratio', 'RSI21_diff', 'MACD_hist_slope', 'Close_over_EMA20'
-    ]
-    target_column = 'Target'  # <-- keepas a column name (not list)
-    # Basic sanity
-    df = df.dropna(subset=feature_columns + [target_column])
-    # --- Walk-Forward Validation Parameters ---
-    train_window_size = 500
-    test_window_size = 100
-    look_back = 60
-    n_features = len(feature_columns)
-
-    # Results
-    all_predictions = []
-    all_actuals = []
-
-    # Number of non-overlapping test windows possible
-    n_splits = (len(df) - train_window_size) // test_window_size
-    print(f"\nNumber of walk-forward splits: {n_splits}")
-
-    for i in range(n_splits):
-        start_idx = i * test_window_size
-        train_end_idx = start_idx + train_window_size
-        test_end_idx = train_end_idx + test_window_size
-        if test_end_idx > len(df):
-            break
-
-        print(f"--- Split {i + 1}/{n_splits} ---")
-
-        # Slice windows
-        train_df = df.iloc[start_idx:train_end_idx]
-        test_df = df.iloc[train_end_idx:test_end_idx]
-
-        # --- Scaling (fit only on train!) ---
-        feature_scaler = MinMaxScaler(feature_range=(0, 1))
-        #feature_scaler = StandardScaler()
-        feature_scaler.fit(train_df[feature_columns])
-
-        scaled_train_features = feature_scaler.transform(train_df[feature_columns])
-
-        # Provide look_back context for test
-        context_df = train_df.iloc[-look_back:]
-        combined_test_df = pd.concat([context_df, test_df], axis=0)
-
-        scaled_combined_features = feature_scaler.transform(combined_test_df[feature_columns])
-
-        # --- Build sequence datasets ---
-        # target must be 1D for our helper
-        train_target = train_df[target_column].values.reshape(-1)
-        test_target = combined_test_df[target_column].values.reshape(-1)
-
-        trainX, trainY = create_classification_dataset(
-            scaled_train_features, train_target, look_back
-        )
-        testX, testY = create_classification_dataset(
-            scaled_combined_features, test_target, look_back
-        )
-
-        if testX.shape[0] == 0:
-            print("Warning: testX is empty. Skipping this split.")
-            continue
-
-        # --- Build & train model (fast) ---
-        model = create_classification_model(look_back, n_features)
-
-        # tf.data pipelines for speed
-        batch = 128 if FAST_MODE else 64
-        epochs = 60 if FAST_MODE else 100
-        patience = 6 if FAST_MODE else 12
-
-        train_ds = tf.data.Dataset.from_tensor_slices((trainX, trainY)).cache().batch(batch).prefetch(tf.data.AUTOTUNE)
-        val_ds = tf.data.Dataset.from_tensor_slices((testX, testY)).batch(batch).prefetch(tf.data.AUTOTUNE)
-
-        callbacks = [
-            EarlyStopping(monitor='val_loss', patience=patience, restore_best_weights=True),
-            ReduceLROnPlateau(monitor='val_loss', factor=0.5, patience=max(2, patience // 2), min_lr=1e-5, verbose=0)
-        ]
-
-        model.fit(train_ds, validation_data=val_ds, epochs=epochs, callbacks=callbacks, verbose=1)
-
-        # --- Predict on test window ---
-        probabilities = model.predict(val_ds, verbose=0).ravel()
-        predictions = (probabilities >= 0.5).astype(int)
-
-        all_predictions.extend(predictions.tolist())
-        all_actuals.extend(testY.reshape(-1).tolist())
-
-    print("\nWalk-forward validation finished.")
-
-    # --- Metrics ---
-    if len(all_actuals) == 0:
-        print("No test samples collected. Increase data length or adjust window sizes.")
+    # ======================================================
+    # Final retrain on the MOST RECENT train window & save
+    # ======================================================
+    # Use the last available full train window (just before the very last test window)
+    final_train_end = len(df) - test_window_size
+    if final_train_end < train_window_size:
+        print("Not enough data for final retrain window; skipping final model save.")
         return
 
-    accuracy = accuracy_score(all_actuals, all_predictions)
-    precision = precision_score(all_actuals, all_predictions, zero_division=0)
-    recall = recall_score(all_actuals, all_predictions, zero_division=0)
+    final_start = final_train_end - train_window_size
+    final_train_df = df.iloc[final_start:final_train_end].copy()
 
-    print("\n--- Overall Classification Metrics ---")
-    print(f"Accuracy:  {accuracy:.4f}")
-    print(f"Precision: {precision:.4f}")
-    print(f"Recall:    {recall:.4f}")
+    # Fit scaler on final window
+    final_scaler = RobustScaler()
+    final_scaler.fit(final_train_df[feature_columns])
+    save_scaler(final_scaler, os.path.join(OUT_DIR, "final_scaler.pkl"))
 
-    # --- Confusion Matrix ---
-    cm = confusion_matrix(all_actuals, all_predictions)
-    plt.figure(figsize=(8, 6))
-    sns.heatmap(cm, annot=True, fmt='d', cmap='Blues',
-                xticklabels=['Not Higher (0)', 'Higher (1)'],
-                yticklabels=['Not Higher (0)', 'Higher (1)'])
-    plt.xlabel('Predicted Label')
-    plt.ylabel('True Label')
-    plt.title('Confusion Matrix')
-    plt.tight_layout()
-    plt.show()
+    X_final_scaled = final_scaler.transform(final_train_df[feature_columns])
+    y_final_raw    = final_train_df[target_column].values.reshape(-1)
+
+    # Build sequences + validation slice
+    Xf, Yf = create_classification_dataset(X_final_scaled, y_final_raw, look_back)
+    if len(Xf) < 10:
+        print("Final retrain: insufficient sequences; skipping.")
+        return
+
+    val_size = max(1, int(len(Xf) * val_frac))
+    Xf_fit, Yf_fit = Xf[:-val_size], Yf[:-val_size]
+    Xf_val, Yf_val = Xf[-val_size:], Yf[-val_size:]
+
+    # Model
+    final_model = create_classification_model_GRU(look_back, len(feature_columns)) if use_gru \
+                  else create_classification_model(look_back, len(feature_columns))
+
+    # Class weights
+    try:
+        classes = np.array([0, 1])
+        weights = compute_class_weight(class_weight='balanced', classes=classes, y=Yf_fit)
+        class_weights_final = {0: float(weights[0]), 1: float(weights[1])}
+    except Exception as e:
+        print("Final class weight computation failed; using 1.0:", e)
+        class_weights_final = {0: 1.0, 1: 1.0}
+
+    # tf.data
+    final_train_ds = tf.data.Dataset.from_tensor_slices((Xf_fit, Yf_fit)).cache().batch(batch_size).prefetch(tf.data.AUTOTUNE)
+    final_val_ds   = tf.data.Dataset.from_tensor_slices((Xf_val, Yf_val)).batch(batch_size).prefetch(tf.data.AUTOTUNE)
+
+    # Callbacks
+    final_cbs = [
+        EarlyStopping(monitor='val_loss', patience=patience, restore_best_weights=True),
+        ReduceLROnPlateau(monitor='val_loss', factor=0.5, patience=max(2, patience//2), min_lr=1e-5, verbose=0),
+    ]
+
+    # Fit
+    final_model.fit(final_train_ds, validation_data=final_val_ds, epochs=epochs,
+                    callbacks=final_cbs, class_weight=class_weights_final, verbose=1)
+
+    # Tune LOCAL threshold on this final window
+    final_val_prob = final_model.predict(final_val_ds, verbose=0).ravel()
+    final_thr_local, fp, fr, ff = find_best_threshold_fbeta(Yf_val, final_val_prob, beta=0.9)
+
+    # Save final model & thresholds
+    save_model(final_model, os.path.join(OUT_DIR, "final_model.keras"))
+    save_threshold(median_thr,     os.path.join(OUT_DIR, "final_threshold_median.txt"))
+    save_threshold(final_thr_local, os.path.join(OUT_DIR, "final_threshold_local.txt"))
+    IST = timezone(timedelta(hours=5, minutes=30))
+    final_meta = {
+        "instrument": instrument,
+        "timeframe": timeframe,
+        "final_train_index": [int(final_start), int(final_train_end - 1)],
+        "final_train_dates": {
+            "start": _date_str(df.index[final_start]),
+            "end":   _date_str(df.index[final_train_end - 1])
+        },
+        "look_back": look_back,
+        "features": feature_columns,
+        "class_weights": class_weights_final,
+        "median_threshold_from_cv": median_thr,
+        "local_threshold_on_final": float(final_thr_local),
+        "local_val": {"precision": float(fp), "recall": float(fr), "Fbeta_0p9": float(ff)},
+        "saved_at": datetime.now(IST).isoformat()
+    }
+    save_json(final_meta, os.path.join(OUT_DIR, "final_meta.json"))
+    print(f"Saved final artifacts in {OUT_DIR}")
+
+
+

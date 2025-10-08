@@ -4,6 +4,7 @@ project:
   seed: 42
 
 data:
+  candle_type: candle # possible options candle and ha
   load_instrument: False
   lookback: 60          # number of past days to use as input
   predict_horizon: 10   # number of days to predict (we will average them)
@@ -26,7 +27,7 @@ kite:
   api_key: "usvvbzqq7736z01b"
   api_secret: "ocq3i8e9sfn9bp7876lf6lib14g0czih"
   request_token: "ALLeZ4sDY1GuF4UgiTf62jxjAquUnWJF"
-  access_token: "jfg1bTTZKWJhYNH1U0bbnEldoul2oh4D"   # after login; can be updated
+  access_token: "shdn2gaHTBvAWJIcgmOPv20DXe1pXd2x"   # after login; can be updated
   api_url: "https://api.kite.trade/session/token"
 
 

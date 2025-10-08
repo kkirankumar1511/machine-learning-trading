@@ -24,20 +24,8 @@ def get_instrument_tokens(kite: KiteConnect):
     df = pd.DataFrame(instruments)
     return df
 
-def calculate_heikin_ashi(df):
-    heikin_ashi_df = pd.DataFrame(index=df.index.values, columns=['open', 'high', 'low', 'close'])
-    heikin_ashi_df['close'] = (df['open'] + df['high'] + df['low'] + df['close']) / 4
-    for i in range(len(df)):
-        if i == 0:
-            heikin_ashi_df.iat[0, 0] = df['open'].iloc[0]
-        else:
-            heikin_ashi_df.iat[i, 0] = (heikin_ashi_df.iat[i - 1, 0] + heikin_ashi_df.iat[i - 1, 3]) / 2
-    heikin_ashi_df['high'] = heikin_ashi_df.loc[:, ['open', 'close']].join(df['high']).max(axis=1)
-    heikin_ashi_df['low'] = heikin_ashi_df.loc[:, ['open', 'close']].join(df['low']).min(axis=1)
-    df['HA_open'] =  heikin_ashi_df['open']
-    df['HA_high'] = heikin_ashi_df['high']
-    df['HA_low'] =  heikin_ashi_df['low']
-    df['HA_close'] = heikin_ashi_df['close']
+def csv_loader(path):
+    df = pd.read_csv(path)
     return df
 
 
